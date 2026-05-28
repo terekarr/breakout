@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LEGO Prison Break</title>
+    <style>
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: linear-gradient(135deg, #1a1a1a, #2c2c2c);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            font-family: Arial, sans-serif;
+            color: #fff;
+        }
+
+        h1 {
+            font-size: clamp(1.4rem, 4vw, 2rem);
+            letter-spacing: 4px;
+            color: #FFD700;
+            text-shadow: 2px 2px 0 #7a5800, -1px -1px 0 #7a5800;
+        }
+
+        .tagline {
+            font-size: 0.8rem;
+            color: #aaa;
+            letter-spacing: 2px;
+            margin-top: -6px;
+        }
+
+        canvas {
+            display: block;
+            width: min(480px, 95vw);
+            height: auto;
+            border-radius: 8px;
+            box-shadow: 0 8px 40px rgba(0,0,0,0.9);
+            cursor: none;
+        }
+    </style>
+</head>
+<body>
+
+<h1>LEGO PRISON BREAK</h1>
+<p class="tagline">Can the prisoner escape the warden?</p>
+<canvas id="canvas"></canvas>
+
+<script>
+'use strict';
+
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+
+const W = 480, H = 560;
+canvas.width  = W;
+canvas.height = H;
+
+// ─── Audio ────────────────────────────────────────────────────────────────────
+
+let audioCtx = null;
+function getAudioCtx() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    return audioCtx;
+}
+
+function playTone(freq, type, duration, volume = 0.25, delay = 0) {
+    const ac   = getAudioCtx();
+    const t    = ac.currentTime + delay;
+    const osc  = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.connect(gain);
+    gain.connect(ac.destination);
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    gain.gain.setValueAtTime(volume, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+    osc.start(t);
+    osc.stop(t + duration + 0.01);
+}
+
+const sounds = {
+    brick(row) {
+        const freqs = [880, 660, 550, 440, 330];
+        playTone(freqs[row], 'square', 0.08, 0.18);
+    },
+    paddle() {
+        // Warden's whistle
+        playTone(1200, 'sine', 0.06, 0.2);
+        playTone(900,  'sine', 0.08, 0.2, 0.06);
+    },
+    wall() {
+        playTone(330, 'sine', 0.05, 0.12);
+    },
+    loseLife() {
+        playTone(330, 'sawtooth', 0.15, 0.28, 0.00);
+        playTone(220, 'sawtooth', 0.25, 0.28, 0.15);
+    },
+    levelUp() {
+        playTone(440, 'sine', 0.10, 0.28, 0.00);
+        playTone(550, 'sine', 0.10, 0.28, 0.10);
+        playTone(660, 'sine', 0.15, 0.28, 0.20);
+    },
+    gameOver() {
+        playTone(330, 'sawtooth', 0.20, 0.28, 0.00);
+        playTone(220, 'sawtooth', 0.20, 0.28, 0.22);
+        playTone(165, 'sawtooth', 0.40, 0.28, 0.44);
+    },
+    win() {
+        [523, 659, 784, 1047].forEach((f, i) => playTone(f, 'sine', 0.18, 0.28, i * 0.12));
+    },
+};
+
+// ─── Bricks ───────────────────────────────────────────────────────────────────
+
+const BRICK_COLS = 8;
+const BRICK_ROWS = 5;
+const BRICK_PAD  = 4;
+const BRICK_TOP  = 65;
+const BRICK_H    = 20;
+const BRICK_W    = (W - (BRICK_COLS + 1) * BRICK_PAD) / BRICK_COLS;
+
+// Prison wall: danger red at top, stone grays below
+const ROW_COLORS = ['#c0392b', '#7f8c8d', '#8e6b47', '#5d8aa8', '#bdc3c7'];
+const ROW_POINTS = [50, 40, 30, 20, 10];
+
+const MAX_LEVEL = 5;
+
+let bricks    = [];
+let score     = 0;
+let lives     = 3;
+let level     = 1;
+let gameOver  = false;
+let youWin    = false;
+let levelUp   = false;
+let particles = [];
+
+function initBricks() {
+    bricks = [];
+    for (let row = 0; row < BRICK_ROWS; row++) {
+        for (let col = 0; col < BRICK_COLS; col++) {
+            bricks.push({
+                x: BRICK_PAD + col * (BRICK_W + BRICK_PAD),
+                y: BRICK_TOP + row * (BRICK_H + BRICK_PAD),
+                w: BRICK_W,
+                h: BRICK_H,
+                color: ROW_COLORS[row],
+                row,
+                active: true,
+            });
+        }
+    }
+}
+
+function spawnParticles(brick) {
+    const cx = brick.x + brick.w / 2;
+    const cy = brick.y + brick.h / 2;
+    for (let i = 0; i < 14; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const spd   = 1.5 + Math.random() * 4;
+        particles.push({
+            x:     cx,
+            y:     cy,
+            vx:    Math.cos(angle) * spd,
+            vy:    Math.sin(angle) * spd,
+            size:  2 + Math.random() * 3,
+            color: brick.color,
+            life:  1.0,
+            decay: 0.030 + Math.random() * 0.025,
+        });
+    }
+}
+
+// ─── Paddle / Warden ─────────────────────────────────────────────────────────
+
+const paddle = {
+    w: 80, h: 14,
+    x: W / 2 - 40,
+    y: H - 42,
+    speed: 7,
+};
+
+function clampPaddle() {
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
+}
+
+// ─── Ball / Prisoner ─────────────────────────────────────────────────────────
+
+const ball = {
+    r: 9,
+    x: 0, y: 0,
+    vx: 0, vy: 0,
+    active: false,
+};
+
+function ballSpeed() { return 5 + (level - 1) * 0.5; }
+
+function resetBall() {
+    ball.active = false;
+    ball.x = paddle.x + paddle.w / 2;
+    ball.y = paddle.y - ball.r - 1;
+    ball.vx = 0;
+    ball.vy = 0;
+}
+
+function launchBall() {
+    if (ball.active) return;
+    ball.active = true;
+    const spd   = ballSpeed();
+    const angle = (Math.random() * 40 - 20) * (Math.PI / 180);
+    ball.vx = spd * Math.sin(angle);
+    ball.vy = -spd;
+}
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+
+const keys = {};
+
+function restartGame() {
+    score    = 0;
+    lives    = 3;
+    level    = 1;
+    gameOver = false;
+    youWin   = false;
+    levelUp  = false;
+    particles = [];
+    initBricks();
+    resetBall();
+}
+
+window.addEventListener('keydown', e => {
+    keys[e.key] = true;
+    if (e.key === ' ') {
+        if (gameOver || youWin) restartGame();
+        else if (levelUp) { levelUp = false; launchBall(); }
+        else launchBall();
+    }
+    e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+function toCanvasX(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    return (clientX - rect.left) * (W / rect.width);
+}
+
+canvas.addEventListener('mousemove', e => {
+    paddle.x = toCanvasX(e.clientX) - paddle.w / 2;
+    clampPaddle();
+});
+canvas.addEventListener('click', () => {
+    if (gameOver || youWin) restartGame();
+    else if (levelUp) { levelUp = false; launchBall(); }
+    else launchBall();
+});
+canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    paddle.x = toCanvasX(e.touches[0].clientX) - paddle.w / 2;
+    clampPaddle();
+}, { passive: false });
+canvas.addEventListener('touchend', () => {
+    if (gameOver || youWin) restartGame();
+    else if (levelUp) { levelUp = false; launchBall(); }
+    else launchBall();
+});
+
+// ─── Collision ────────────────────────────────────────────────────────────────
+
+function checkBrickCollisions() {
+    for (const brick of bricks) {
+        if (!brick.active) continue;
+
+        if (ball.x + ball.r < brick.x || ball.x - ball.r > brick.x + brick.w ||
+            ball.y + ball.r < brick.y || ball.y - ball.r > brick.y + brick.h) continue;
+
+        brick.active = false;
+        score += ROW_POINTS[brick.row];
+        sounds.brick(brick.row);
+        spawnParticles(brick);
+
+        const overlapL = (ball.x + ball.r) - brick.x;
+        const overlapR = (brick.x + brick.w) - (ball.x - ball.r);
+        const overlapT = (ball.y + ball.r) - brick.y;
+        const overlapB = (brick.y + brick.h) - (ball.y - ball.r);
+
+        if (Math.min(overlapL, overlapR) < Math.min(overlapT, overlapB)) ball.vx = -ball.vx;
+        else ball.vy = -ball.vy;
+
+        break;
+    }
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+
+function updateParticles() {
+    for (const p of particles) {
+        p.x   += p.vx;
+        p.y   += p.vy;
+        p.vy  += 0.12;
+        p.life -= p.decay;
+    }
+    particles = particles.filter(p => p.life > 0);
+}
+
+function update() {
+    updateParticles();
+    if (gameOver || youWin || levelUp) return;
+
+    if (keys['ArrowLeft']  || keys['a'] || keys['A']) { paddle.x -= paddle.speed; clampPaddle(); }
+    if (keys['ArrowRight'] || keys['d'] || keys['D']) { paddle.x += paddle.speed; clampPaddle(); }
+
+    if (!ball.active) {
+        ball.x = paddle.x + paddle.w / 2;
+        ball.y = paddle.y - ball.r - 1;
+        return;
+    }
+
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+
+    if (ball.x - ball.r <= 0) { ball.vx =  Math.abs(ball.vx); ball.x = ball.r;     sounds.wall(); }
+    if (ball.x + ball.r >= W) { ball.vx = -Math.abs(ball.vx); ball.x = W - ball.r; sounds.wall(); }
+    if (ball.y - ball.r <= 0) { ball.vy =  Math.abs(ball.vy); ball.y = ball.r;     sounds.wall(); }
+
+    // Paddle hit
+    if (ball.vy > 0 &&
+        ball.y + ball.r >= paddle.y &&
+        ball.y - ball.r <= paddle.y + paddle.h &&
+        ball.x + ball.r >= paddle.x &&
+        ball.x - ball.r <= paddle.x + paddle.w) {
+
+        const hitPos = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2);
+        const angle  = hitPos * (Math.PI / 3);
+        const spd    = ballSpeed();
+        ball.vx = spd * Math.sin(angle);
+        ball.vy = -spd * Math.cos(angle);
+        ball.y  = paddle.y - ball.r - 1;
+        sounds.paddle();
+    }
+
+    checkBrickCollisions();
+
+    if (ball.y - ball.r > H) {
+        lives--;
+        if (lives <= 0) { gameOver = true; sounds.gameOver(); }
+        else { sounds.loseLife(); resetBall(); }
+    }
+
+    if (bricks.every(b => !b.active)) {
+        if (level >= MAX_LEVEL) { youWin = true; sounds.win(); }
+        else {
+            level++;
+            initBricks();
+            resetBall();
+            levelUp = true;
+            sounds.levelUp();
+        }
+    }
+}
+
+// ─── Draw helpers ─────────────────────────────────────────────────────────────
+
+function legoHead(cx, cy, r, eyeExpr) {
+    // Yellow Lego head
+    ctx.fillStyle = '#FFD700';
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outline
+    ctx.strokeStyle = '#9a7100';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Eyes
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.arc(cx - r * 0.33, cy - r * 0.1, r * 0.17, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx + r * 0.33, cy - r * 0.1, r * 0.17, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (eyeExpr === 'stern') {
+        // Flat angry eyebrows
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(cx - r * 0.55, cy - r * 0.45); ctx.lineTo(cx - r * 0.12, cy - r * 0.32); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(cx + r * 0.55, cy - r * 0.45); ctx.lineTo(cx + r * 0.12, cy - r * 0.32); ctx.stroke();
+        // Flat stern mouth
+        ctx.beginPath(); ctx.moveTo(cx - r * 0.33, cy + r * 0.38); ctx.lineTo(cx + r * 0.33, cy + r * 0.38); ctx.stroke();
+    } else {
+        // Worried eyebrows (prisoner)
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(cx - r * 0.55, cy - r * 0.38); ctx.lineTo(cx - r * 0.12, cy - r * 0.28); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(cx + r * 0.55, cy - r * 0.38); ctx.lineTo(cx + r * 0.12, cy - r * 0.28); ctx.stroke();
+        // Open worried mouth
+        ctx.fillStyle = '#000';
+        ctx.beginPath();
+        ctx.arc(cx, cy + r * 0.38, r * 0.22, 0, Math.PI);
+        ctx.fill();
+    }
+}
+
+// ─── Draw functions ───────────────────────────────────────────────────────────
+
+function drawBackground() {
+    // Dark stone base
+    ctx.fillStyle = '#1c1c1c';
+    ctx.fillRect(0, 0, W, H);
+
+    // Freedom sky at the top (above bricks)
+    const sky = ctx.createLinearGradient(0, 0, 0, BRICK_TOP - 10);
+    sky.addColorStop(0, '#0d3b6e');
+    sky.addColorStop(1, '#1c1c1c');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, BRICK_TOP - 10);
+
+    // Stone mortar lines
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+    for (let y = 0; y < H; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+    // Prison bars on sides
+    ctx.fillStyle = 'rgba(80,80,80,0.35)';
+    for (let i = 0; i < 3; i++) {
+        ctx.fillRect(i * 8, 0, 4, H);
+        ctx.fillRect(W - 4 - i * 8, 0, 4, H);
+    }
+}
+
+function drawBricks() {
+    for (const brick of bricks) {
+        if (!brick.active) continue;
+
+        // Main body
+        ctx.fillStyle = brick.color;
+        ctx.beginPath();
+        ctx.roundRect(brick.x, brick.y, brick.w, brick.h, 3);
+        ctx.fill();
+
+        // Bottom shadow (3D depth)
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.beginPath();
+        ctx.roundRect(brick.x + 2, brick.y + brick.h - 4, brick.w - 4, 3, 1);
+        ctx.fill();
+
+        // Right shadow
+        ctx.fillStyle = 'rgba(0,0,0,0.2)';
+        ctx.fillRect(brick.x + brick.w - 3, brick.y + 3, 2, brick.h - 7);
+
+        // Top shine
+        ctx.fillStyle = 'rgba(255,255,255,0.22)';
+        ctx.beginPath();
+        ctx.roundRect(brick.x + 3, brick.y + 2, brick.w - 6, 4, 2);
+        ctx.fill();
+
+        // Lego studs (2 per brick)
+        const studY = brick.y + 5;
+        for (const frac of [0.28, 0.72]) {
+            const sx = brick.x + brick.w * frac;
+            ctx.fillStyle = brick.color;
+            ctx.beginPath();
+            ctx.ellipse(sx, studY, 4, 3, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.ellipse(sx, studY, 4, 3, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = 'rgba(255,255,255,0.3)';
+            ctx.beginPath();
+            ctx.ellipse(sx - 1, studY - 1, 2, 1.2, 0, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+}
+
+function drawWarden() {
+    const cx = paddle.x + paddle.w / 2;
+
+    // Body (dark navy uniform)
+    const g = ctx.createLinearGradient(paddle.x, paddle.y, paddle.x, paddle.y + paddle.h);
+    g.addColorStop(0, '#1565c0');
+    g.addColorStop(1, '#0d3880');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 6);
+    ctx.fill();
+
+    // Uniform stripe
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.beginPath();
+    ctx.roundRect(paddle.x + 4, paddle.y + 2, paddle.w - 8, 3, 2);
+    ctx.fill();
+
+    // Gold badge
+    ctx.fillStyle = '#FFD700';
+    ctx.beginPath();
+    ctx.arc(cx, paddle.y + paddle.h / 2 + 1, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warden head above paddle
+    const headCY = paddle.y - 11;
+    const headR  = 10;
+    legoHead(cx, headCY, headR, 'stern');
+
+    // Police cap
+    ctx.fillStyle = '#0d3880';
+    ctx.beginPath();
+    ctx.roundRect(cx - headR - 2, headCY - headR - 7, (headR + 2) * 2, 8, 2);
+    ctx.fill();
+    // Cap brim
+    ctx.fillStyle = '#1565c0';
+    ctx.beginPath();
+    ctx.roundRect(cx - headR - 4, headCY - headR, (headR + 4) * 2, 4, 2);
+    ctx.fill();
+    // Cap badge
+    ctx.fillStyle = '#FFD700';
+    ctx.beginPath();
+    ctx.arc(cx, headCY - headR - 3, 3, 0, Math.PI * 2);
+    ctx.fill();
+}
+
+function drawPrisoner() {
+    const r = ball.r;
+
+    // Yellow glow
+    ctx.shadowColor = '#FFD700';
+    ctx.shadowBlur  = 14;
+
+    legoHead(ball.x, ball.y, r, 'worried');
+    ctx.shadowBlur = 0;
+
+    // Prisoner stripe cap (top half stripes)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, r, Math.PI, 0);
+    ctx.clip();
+    const stripeW = (r * 2) / 4;
+    for (let i = 0; i < 4; i++) {
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(0,0,0,0.55)' : 'rgba(255,255,255,0.3)';
+        ctx.fillRect(ball.x - r + i * stripeW, ball.y - r, stripeW, r);
+    }
+    ctx.restore();
+
+    // Re-draw outline over stripes
+    ctx.strokeStyle = '#9a7100';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+}
+
+function drawParticles() {
+    for (const p of particles) {
+        ctx.globalAlpha = p.life;
+        ctx.fillStyle   = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+    ctx.font = 'bold 15px Arial';
+    ctx.fillStyle = '#FFD700';
+    ctx.textAlign = 'left';
+    ctx.fillText('PTS ' + score, 22, 24);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ccc';
+    ctx.fillText('LVL ' + level, W / 2, 24);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#FFD700';
+    let hearts = '';
+    for (let i = 0; i < 3; i++) hearts += (i < lives ? '♥ ' : '♡ ');
+    ctx.fillText(hearts.trim(), W - 22, 24);
+}
+
+function drawHint() {
+    if (!ball.active && !gameOver && !youWin) {
+        ctx.fillStyle = 'rgba(255,255,255,0.4)';
+        ctx.font = '13px Arial';
+        ctx.textAlign = 'center';
+        ctx.fillText('Click or SPACE to launch the prisoner!', W / 2, H - 8);
+    }
+}
+
+function drawOverlay(title, titleColor, lines) {
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = titleColor;
+    ctx.font = 'bold 52px Arial';
+    ctx.fillText(title, W / 2, H / 2 - 60);
+    lines.forEach(([text, color, font], i) => {
+        ctx.fillStyle = color;
+        ctx.font = font;
+        ctx.fillText(text, W / 2, H / 2 - 10 + i * 38);
+    });
+}
+
+function draw() {
+    drawBackground();
+    drawBricks();
+    drawParticles();
+    drawWarden();
+    drawPrisoner();
+    drawHUD();
+    drawHint();
+
+    if (levelUp) {
+        drawOverlay('ALMOST FREE!', '#FFD700', [
+            ['LEVEL ' + level, '#fff', 'bold 28px Arial'],
+            ['Running faster...', '#aaa', 'bold 16px Arial'],
+            ['Click or SPACE to keep running!', 'rgba(255,255,255,0.45)', '14px Arial'],
+        ]);
+    }
+    if (gameOver) {
+        drawOverlay('CAUGHT!', '#f44336', [
+            ['Back to your cell...', '#aaa', 'bold 18px Arial'],
+            ['Score: ' + score, '#f0d9b5', 'bold 20px Arial'],
+            ['Click or SPACE to try again', 'rgba(255,255,255,0.45)', '14px Arial'],
+        ]);
+    }
+    if (youWin) {
+        drawOverlay('ESCAPED!', '#FFD700', [
+            ['FREEDOM!!!', '#4caf50', 'bold 30px Arial'],
+            ['Score: ' + score, '#f0d9b5', 'bold 20px Arial'],
+            ['Click or SPACE to play again', 'rgba(255,255,255,0.45)', '14px Arial'],
+        ]);
+    }
+}
+
+// ─── Start ────────────────────────────────────────────────────────────────────
+
+initBricks();
+resetBall();
+
+function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
